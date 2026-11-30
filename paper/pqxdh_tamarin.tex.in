@@ -1,0 +1,310 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+        frame=single,framerule=0.3pt,xleftmargin=1em,xrightmargin=1em}
+\newcommand{\tool}[1]{\textsc{#1}}
+\newcommand{\lem}[1]{\texttt{#1}}
+\newcommand{\ok}{\textcolor{green!50!black}{\checkmark}}
+\newcommand{\att}{\textcolor{red!70!black}{\ensuremath{\times}}}
+\newcommand{\wit}{\textcolor{orange!80!black}{trace}}
+
+\title{A Faithful \tool{Tamarin} Analysis of Signal's PQXDH:\\
+\large Real Diffie--Hellman, Harvest-Now-Decrypt-Later, and KEM Binding}
+\author{Najieb Tarhouni\\ \small Independent researcher\\
+\small\texttt{EMAIL-PLACEHOLDER}}
+\date{\small Version 0.2 --- 30 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+PQXDH is the post-quantum initial key agreement used by Signal. It has been
+analysed with \tool{ProVerif} and \tool{CryptoVerif} and in pen-and-paper
+game-based models, but existing \tool{Tamarin} models either replace the
+Diffie--Hellman (DH) operations by KEMs to keep verification tractable, or
+exclude quantum breaks that occur before the responder completes. We present
+a \tool{Tamarin} model of PQXDH (revision~3) that keeps \emph{real} DH
+(Tamarin's built-in DH theory), covers all four handshake modes (with and
+without a one-time curve prekey; one-time or last-resort PQ prekey), and uses
+a harvest-now-decrypt-later (HNDL) adversary that, after a single quantum
+event, can compute the discrete logarithm of \emph{every} curve key, including
+identity keys, and hence forge XEdDSA signatures. The model is parameterised by
+three KEM configurations: key-binding (ML-KEM-like), non-binding, and
+non-binding with the PQ public key fed into the session KDF.
+All 26 lemmas are proved or refuted automatically in each configuration
+(RUNTIME-SHORT per configuration on two CPU cores). We obtain:
+(i)~HNDL secrecy from both Alice's and Bob's view;
+(ii)~a \tool{Tamarin} rediscovery of the KEM re-encapsulation attack of
+Bhargavan et al.\ for non-binding KEMs, showing that it breaks Bob's HNDL
+guarantee and his agreement on the PQ prekey, together with a proof that
+either key-binding or feeding the PQ public key into the KDF removes it;
+(iii)~machine-checked statements of three known deployment caveats (the
+unsigned one-time curve prekey, replay without one-time prekeys, and the
+active-quantum non-goal). Methodologically, we show that splitting DH
+computations so that each rule performs a single exponentiation with a
+variable base reduces precomputation from more than 15 minutes (with
+proof search running out of memory) to about 5 seconds. Model, proofs and
+scripts are open source.
+\end{abstract}
+
+\section{Introduction}
+
+Signal replaced X3DH by PQXDH~\cite{pqxdh-spec} to protect initial messages
+against ``harvest now, decrypt later'' (HNDL) attackers. Its design combines
+three or four X25519 DH values with a shared secret from a post-quantum KEM,
+while authentication remains classical (XEdDSA signatures and DH).
+
+Bhargavan, Jacomme, Kiefer and Schmidt~\cite{bjks24} verified PQXDH with
+\tool{ProVerif} and \tool{CryptoVerif}. Among other findings, they pointed out a
+potential \emph{KEM re-encapsulation attack} if the KEM shared secret does not
+bind the public key. Fiedler and G\"unther~\cite{fg25} gave a game-based
+proof covering all protocol modes and ``maximum exposure'' security, and showed
+that Kyber and ML-KEM satisfy the binding notion this requires. Deniability has
+been analysed in~\cite{fj24,kntw25}.
+
+Two lines of work have used \tool{Tamarin}~\cite{tamarin} on PQXDH. Futivi\'c's
+master's thesis~\cite{futivic24} models a \emph{modified} PQXDH in which DH
+computations are replaced by KEM computations, because verification with DH
+was too slow. Said, Naska, Morio and K\"unnemann~\cite{snmk26} extend X3DH
+models with ML-KEM keys as part of an application-level verification of Signal
+and WhatsApp clients. Their Signal authentication result does not cover a DH
+break before the responder completes the handshake.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item A \tool{Tamarin} model of PQXDH revision~3 with \emph{real} DH, XEdDSA-style
+  dual-use identity keys, all four modes, a malicious key server, classical
+  key-compromise oracles, and an HNDL adversary with discrete-log and signature
+  forgery capabilities (\S\ref{sec:model}).
+\item A simple, reusable technique that makes real DH tractable: one
+  variable-base exponentiation per rule, together with fresh-typed reveal
+  rules, signature verification by pattern matching, and single-shot reveal
+  flags for one-time keys (\S\ref{sec:method}).
+\item Fully automatic proofs and attack traces for 26 lemmas in three KEM
+  configurations, including HNDL secrecy from Bob's view and a mechanised
+  account of the re-encapsulation attack and of two countermeasures
+  (\S\ref{sec:results}).
+\end{enumerate}
+
+\section{The Model}\label{sec:model}
+
+\paragraph{Keys and parties.}
+Each party registers one identity secret $ik$ used both as the X25519 exponent
+($IK = g^{ik}$) and as the XEdDSA signing key. The adversary therefore learns
+both capabilities at once, whether $ik$ leaks classically or through a
+discrete-log computation. Identity keys are distributed authentically,
+modelling safety-number verification as in~\cite{bjks24}. Bob publishes a
+signed curve prekey $SPK$, signed one-time PQ prekeys and signed last-resort
+PQ prekeys, and \emph{unsigned} one-time curve prekeys $OPK$. Signed encodings
+carry the type tags \texttt{'ec'} and \texttt{'kem'}, mirroring
+\texttt{EncodeEC}/\texttt{EncodeKEM}. The key server is the network adversary:
+Alice receives bundles from the network.
+
+\paragraph{Handshake.}
+Alice verifies both signatures and computes
+\[DH_1 = SPK^{ik_A},\; DH_2 = IK_B^{ek},\; DH_3 = SPK^{ek},\; DH_4 = OPK^{ek}
+\text{ (if present)},\]
+encapsulates to the PQ prekey and derives the session key
+\[ct = \mathsf{encaps}(m, PQPK), \qquad
+  SK = \mathsf{KDF}(DH_1\|DH_2\|DH_3[\|DH_4]\|ss).\]
+She sends $IK_A$, $EK_A$,
+$ct$, the prekey identifiers and an AEAD ciphertext with associated data
+$IK_A\|IK_B$. Bob recomputes $SK$, checks the AEAD, and deletes the one-time
+prekeys he used. One-time prekeys are linear facts, so they cannot be used or
+revealed after deletion.
+
+\paragraph{KEM configurations.}
+Encapsulation is public and deterministic in the encapsulated message $m$, so
+the adversary can encapsulate any $m$ it knows to any public key. We use
+Tamarin's preprocessor to select the shared secret:
+\begin{center}\begin{tabular}{ll}\toprule
+Configuration & Shared secret / KDF input\\\midrule
+\texttt{binding} (default) & $ss = \mathsf{kss}(m, pk)$ \quad (ML-KEM: $K = G(m\|H(ek))$)\\
+\texttt{nonbinding} & $ss = \mathsf{kss}(m)$\\
+\texttt{nonbinding\_kdfpk} & $ss = \mathsf{kss}(m)$, and $pk$ is appended to the KDF input\\\bottomrule
+\end{tabular}\end{center}
+
+\paragraph{Adversary.}
+Dolev--Yao network control, plus reveal rules for identity keys, signed
+prekeys, one-time curve prekeys and PQ prekeys. One-time keys can be revealed
+only before use. A single \texttt{QBreak} event models the arrival of a
+cryptographically relevant quantum computer. Afterwards, rule
+\texttt{Q\_DLog} reveals the exponent of any curve key ever generated,
+including identity, signed, one-time and ephemeral keys. The KEM is not
+affected.
+
+\section{Making Real Diffie--Hellman Tractable}\label{sec:method}
+
+Our first, direct model computed all DH values of a party in one rule. Its
+precomputation did not finish within 15 minutes, and proof search for simple
+executability lemmas exhausted 7\,GB of memory. The cause is the number of
+AC-variants: every exponentiation $X^{e}$ with an adversary-controlled base $X$
+has several variants, and the variants of a rule multiply. Four changes fixed
+the problem without changing protocol semantics:
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{One exponentiation per rule.} Alice's (and Bob's) computation is
+  split into rules \texttt{Alice\_1}\dots\texttt{Alice\_4} that each perform
+  one exponentiation and pass the result in a state fact. State variables
+  holding secrets are annotated as fresh (\verb|~ek|). Because the intermediate
+  states are local to one party, the set of observable traces is unchanged.
+  Precomputation dropped to about 5 seconds.
+\item \textbf{Fresh-typed reveals and typing lemmas.} Reveal rules output
+  \verb|Out(~k)| instead of an untyped variable. Small \texttt{[reuse]}
+  lemmas state that every revealed secret was produced by the corresponding
+  generator, which prunes impossible sources early.
+\item \textbf{Signatures by pattern matching.} In the signing theory,
+  $\mathsf{verify}(\sigma, m, \mathsf{pk}(sk)) = \mathsf{true}$ holds exactly
+  when $\sigma = \mathsf{sign}(m, sk)$. Matching on
+  $\mathsf{sign}(\langle\texttt{'ec'}, SPK\rangle, \sim ik_B)$ in the premise is
+  therefore equivalent to an \texttt{Eq(verify(...),true)} restriction, but it
+  avoids equation splits.
+\item \textbf{Single-shot reveal flags.} A reveal rule that consumes and
+  re-creates a one-time-key fact causes a backward-search loop. Facts instead
+  carry a \texttt{'fresh'}/\texttt{'leaked'} flag, and a key may be revealed at
+  most once.
+\end{enumerate}
+
+Three helper lemmas guide the remaining proofs: the KEM secret of a genuine
+prekey falls only to that prekey (\lem{ss\_secrecy\_honest}); Alice's KEM
+secret falls only to her PQ prekey or to an earlier signature compromise
+(\lem{ss\_secrecy}); and Bob's $DH_1$ becomes known only after $ik_A$ or
+$spk_B$ leaks (\lem{dh1\_secrecy\_B}).
+
+\section{Results}\label{sec:results}
+
+Table~\ref{tab:results} lists all non-helper lemmas. ``$\le i$'' means
+``before the session at time $i$''. Alice-side lemmas are indexed by the
+\emph{public keys} Alice used rather than by prekey identifiers, because
+identifiers are unauthenticated labels (see \S\ref{sec:discussion}).
+
+\begin{table}[t]\centering\small
+\caption{Results per KEM configuration. \ok\ = proved; \att\ = counterexample
+found; \wit\ = existence of the described trace proved (an attack witness);
+--- = no such trace exists. Times are wall-clock for the full run of each
+configuration (2 CPU cores).}\label{tab:results}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{>{\footnotesize\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{6.2cm}ccc}\toprule
+Lemma & Statement (informal) & bind. & non-b. & non-b.+pk\\\midrule
+RESULTS-ROWS
+\midrule
+\multicolumn{2}{l}{Wall-clock time (all 26 lemmas incl.\ helpers)} & RUNTIMES\\
+\bottomrule\end{tabular}
+\end{table}
+
+\paragraph{HNDL secrecy.} \lem{hndl\_secrecy\_A} states that if the quantum
+break happens after Alice's session, $SK$ stays secret unless the PQ prekey
+Alice used is compromised. This holds even though \emph{every} DH secret,
+including both identity keys, is eventually revealed. \lem{hndl\_secrecy\_B}
+states the same guarantee from Bob's view, indexed by Bob's own PQ prekey. It
+holds only when the KEM binds the public key, or when the public key is fed into
+the KDF.
+
+\paragraph{Re-encapsulation.}\sloppy With a non-binding KEM, Tamarin finds the
+following trace (\lem{reencapsulation\_attack}). Alice encapsulates $m$ to a
+genuine PQ prekey $P_2$ of Bob that has been compromised. The adversary
+decapsulates $m$, re-encapsulates it to another, uncompromised prekey $P$, and
+rewrites the prekey identifier. Bob derives the \emph{same} $SK$ as Alice and
+accepts, believing that $P$ protects the session. Classically, $SK$ remains
+secret because the DH part is intact, but Bob's agreement on the PQ prekey
+fails (\lem{auth\_B\_pqkey}). After a later quantum break the adversary
+learns $SK$, although Bob's own PQ prekey $P$ was never compromised, which
+violates Bob's HNDL guarantee. \lem{hndl\_reencapsulation\_attack} proves
+that this combined trace exists with a non-binding KEM and does not exist in
+the other two configurations. This is the attack described
+in~\cite{bjks24}. We reproduce it in an independent tool, extend it to the
+HNDL setting, and mechanise both countermeasures. PQXDH as deployed uses
+Kyber/ML-KEM, which are key-binding~\cite{fg25}. In our model the attack is
+therefore relevant only if the KEM is replaced by a non-binding one.
+
+\fussy
+\section{Discussion}\label{sec:discussion}
+
+\paragraph{The unsigned OPK.} Because one-time curve prekeys are not signed, a
+malicious server can substitute its own. \lem{fs\_A} shows that, against an
+untrusted server, forward secrecy (identity key of B compromised after the
+session) rests on $SPK$ \emph{and} the PQ prekey. \lem{fs\_A\_honest\_opk}
+shows that a genuine OPK adds a third factor. \lem{opk\_substitution\_fs\_loss}
+proves the existence of a trace in which $SK$ leaks after the session although
+no OPK is ever revealed.
+
+\paragraph{Replay.} Bob's agreement is injective whenever a one-time curve
+\emph{or} one-time PQ prekey is used (\lem{no\_replay\_*}). With only a
+last-resort PQ prekey and no OPK, Tamarin finds a replay that Bob accepts twice,
+matching the caveat in the specification.
+
+\paragraph{Prekey identifiers.} An early version of our lemmas was stated over
+the identifiers Alice received. Tamarin found traces in which the server
+relabels a compromised key's identifier. These traces are not attacks on PQXDH,
+since Bob simply looks up a different key and derives a different secret. They
+show that security statements must be indexed by the public keys actually
+used. This is easy to get wrong when writing lemmas over bundle contents.
+
+\paragraph{Active quantum adversary.} As expected and stated by the
+specification, an adversary able to break DH \emph{before} the session
+can impersonate Bob, because authentication is classical
+(\lem{active\_quantum\_attack}).
+
+\section{Limitations and Future Work}
+We do not model ephemeral-key or state reveal, ciphertext-binding variants
+beyond the two configurations above, the Double Ratchet or the newer SPQR
+``triple ratchet'' continuation, or deniability. Extending the model to the
+full triple ratchet in the style of the \tool{Tamarin} analysis of iMessage
+PQ3~\cite{pq3} is the natural next step. A finer KEM model following
+Cremers, Dax and Medinger~\cite{cdm24} would cover malicious-key binding
+notions.
+
+\section*{Artifact}
+The model (\texttt{pqxdh\_faithful.spthy}), proof outputs and the script
+\texttt{run\_all.sh} reproducing Table~\ref{tab:results} are available at
+\texttt{REPO-PLACEHOLDER}. Tool versions: \tool{Tamarin} 1.12.0,
+\tool{Maude} 3.5.1.
+
+\section*{Use of AI Tools}
+The model, the lemmas and this text were developed with substantial assistance
+from an AI system (Anthropic's Claude), under the direction of the author, who
+takes responsibility for the content. Every security claim in this paper is a
+machine-checked \tool{Tamarin} result that can be reproduced with the
+published artifact.
+
+\begin{thebibliography}{99}\small
+\bibitem{pqxdh-spec} E.~Kret and R.~Schmidt. \emph{The PQXDH Key Agreement
+  Protocol}, revision~3. Signal, 2023 (updated 2024).
+  \url{https://signal.org/docs/specifications/pqxdh/}
+\bibitem{bjks24} K.~Bhargavan, C.~Jacomme, F.~Kiefer, R.~Schmidt.
+  Formal verification of the PQXDH post-quantum key agreement protocol for
+  end-to-end secure messaging. USENIX Security 2024.
+\bibitem{fg25} R.~Fiedler, F.~G\"unther. Security analysis of Signal's PQXDH
+  handshake. PKC 2025.
+\bibitem{fj24} R.~Fiedler, C.~Janson. A deniability analysis of Signal's
+  initial handshake PQXDH. PoPETs 2024; ePrint 2024/741.
+\bibitem{kntw25} S.~Katsumata, G.~Niot, I.~Tucker, T.~Wiggers.
+  Comprehensive deniability analysis of Signal handshake protocols: X3DH,
+  PQXDH to fully post-quantum with deniable ring signatures.
+  USENIX Security 2025.
+\bibitem{futivic24} I.~Futivi\'c. \emph{Formalna verifikacija post-kvantnog
+  protokola pomo\'cu alata Tamarin}. Master's thesis, University of Zagreb,
+  FER, 2024. \url{https://urn.nsk.hr/urn:nbn:hr:168:404428}
+\bibitem{snmk26} M.~Said, A.~Naska, K.~Morio, R.~K\"unnemann. From specs to
+  apps: Verifying and monitoring models of Signal and WhatsApp. ACM CCS 2026;
+  ePrint 2026/1979.
+\bibitem{tamarin} S.~Meier, B.~Schmidt, C.~Cremers, D.~Basin. The TAMARIN
+  prover for the symbolic analysis of security protocols. CAV 2013.
+\bibitem{pq3} F.~Linker, R.~Sasse, D.~Basin. A formal analysis of Apple's
+  iMessage PQ3 protocol. USENIX Security 2025; ePrint 2024/1395.
+\bibitem{cdm24} C.~Cremers, A.~Dax, N.~Medinger. Keeping up with the KEMs:
+  Stronger security notions for KEMs and automated analysis of KEM-based
+  protocols. ACM CCS 2024.
+\end{thebibliography}
+\end{document}

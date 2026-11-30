@@ -1,0 +1,45 @@
+maude tool: 'maude'
+ checking version: 3.5.1. OK.
+ checking installation: OK.
+[Theory PQXDH_Faithful] Theory loaded
+[Theory PQXDH_Faithful] Theory translated
+[Theory PQXDH_Faithful] Theory closed
+[Saturating Sources] Step 1 (Max 5)
+[Saturating Sources] Done
+
+==============================================================================
+summary of summaries:
+
+analyzed: pqxdh_faithful.spthy
+
+  output:          results/proved_nonbinding.spthy
+  processing time: 157.52s
+  
+  typ_ik (all-traces): verified (8 steps)
+  typ_spk (all-traces): verified (8 steps)
+  typ_opk (all-traces): verified (8 steps)
+  typ_pq (all-traces): verified (11 steps)
+  typ_dl (all-traces): verified (15 steps)
+  exec_opk_ot (exists-trace): verified (25 steps)
+  exec_noopk_lr (exists-trace): verified (23 steps)
+  prekeys_authentic (all-traces): verified (40 steps)
+  secrecy_A_classical (all-traces): verified (83 steps)
+  fs_A (all-traces): verified (214 steps)
+  fs_A_honest_opk (all-traces): verified (180 steps)
+  opk_substitution_fs_loss (exists-trace): verified (25 steps)
+  ss_secrecy (all-traces): verified (31 steps)
+  hndl_secrecy_A (all-traces): verified (35 steps)
+  active_quantum_attack (exists-trace): verified (33 steps)
+  dh1_secrecy_B (all-traces): verified (20 steps)
+  secrecy_B (all-traces): verified (309 steps)
+  auth_B (all-traces): verified (336 steps)
+  ss_secrecy_honest (all-traces): verified (48 steps)
+  auth_B_pqkey (all-traces): falsified - found trace (27 steps)
+  hndl_secrecy_B (all-traces): falsified - found trace (45 steps)
+  reencapsulation_attack (exists-trace): verified (32 steps)
+  hndl_reencapsulation_attack (exists-trace): verified (47 steps)
+  no_replay_with_opk (all-traces): verified (68 steps)
+  no_replay_with_pqopk (all-traces): verified (54 steps)
+  replay_without_onetime_keys (exists-trace): verified (38 steps)
+
+==============================================================================

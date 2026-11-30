@@ -1,0 +1,394 @@
+theory PQXDH_Faithful
+begin
+
+/*
+ * Faithful symbolic model of Signal's PQXDH (spec revision 3, 2023-05-24,
+ * last updated 2024-01-23) for the Tamarin prover.
+ *
+ * Unlike previous Tamarin models, Diffie-Hellman is NOT replaced by a KEM:
+ * DH1..DH4 are computed with Tamarin's built-in diffie-hellman theory.
+ *
+ * Modelling choices
+ *  - XEdDSA: one secret ~ik is both the X25519 exponent ('g'^~ik) and the
+ *    signing key (pk(~ik)); revealing / dlog-ing it gives both powers.
+ *  - Identity keys are distributed authentically (out-of-band safety-number
+ *    verification, as in Bhargavan et al. USENIX'24). The key server is the
+ *    network adversary: bundles are read from In().
+ *  - PQKEM, three configurations (Tamarin preprocessor flags):
+ *      default      ss = kss(<m, pk>)  key-binding (ML-KEM / Kyber-r3 style:
+ *                   K = G(m || H(ek)) binds the encapsulation key)
+ *      -D=NONBINDING ss = kss(m)      non-binding KEM (attacker that learns m
+ *                   can re-encapsulate it to ANY public key)
+ *      -D=NONBINDING -D=KDFPK  non-binding KEM, but the PQ public key is also
+ *                   fed into the session KDF (countermeasure of BJKS'24)
+ *    encaps(m, pk) is public and deterministic in m, so the adversary can
+ *    re-encapsulate any m it knows.
+ *  - Encode tags: 'ec' / 'kem' type prefixes (spec 2.x EncodeEC / EncodeKEM).
+ *  - AEAD: aenc(k, m, ad) with explicit verification aver().
+ *  - HNDL / quantum adversary: a single QBreak() event; afterwards the
+ *    adversary may compute the discrete log of ANY curve public key ever
+ *    generated (rule Q_DLog). This also yields XEdDSA forgeries.
+ *  - One-time curve and pqkem prekeys are linear facts carrying a
+ *    'fresh'/'leaked' flag: consumed on use (deletion), so they can only be
+ *    revealed BEFORE use, and at most once (avoids a backward-search loop).
+ *  - DH values are computed one exponentiation per rule (Alice_1..4,
+ *    Bob_1..4). Semantically identical; reduces AC variants by orders of
+ *    magnitude (full theory precomputation: >15 min -> ~5 s).
+ *  - Prekey identifiers are unauthenticated labels; Alice-side lemmas are
+ *    therefore stated over the public keys actually used.
+ *  - Not modelled: ephemeral-key/state reveal, ciphertext-(non)binding
+ *    beyond the above, Double Ratchet / SPQR continuation, deniability.
+ *  - Mode flags in actions: opk = 'none' when no one-time curve prekey;
+ *    pqt = 'ot' (one-time PQOPK) or 'lr' (last-resort PQSPK).
+ */
+
+builtins: diffie-hellman, signing
+functions: kdf/1, kpk/1, encaps/2, decaps/2, kss/1,
+           aenc/3, aver/3, aok/0
+equations:
+  decaps(dk, encaps(m, kpk(dk))) = m,
+  aver(k, aenc(k, m, ad), ad) = aok
+
+#ifdef NONBINDING
+macros: KSS(m, pk) = kss(m)
+#else
+macros: KSS(m, pk) = kss(<m, pk>)
+#endif
+
+#ifdef KDFPK
+macros: PQX(pk) = pk
+#else
+macros: PQX(pk) = 'nopk'
+#endif
+
+restriction Eq:     "All x y #i. Eq(x, y) @ #i ==> x = y"
+restriction QAfter: "All #i. QDLog() @ #i ==> Ex #j. QBreak() @ #j & #j < #i"
+restriction QOnce:  "All #i #j. QBreak() @ #i & QBreak() @ #j ==> #i = #j"
+
+/* ---------------- Long-term identity keys ---------------- */
+rule Register_IK:
+  [ Fr(~ik) ]
+  --[ Register($A), KeyIK(~ik) ]->
+  [ !Ltk($A, ~ik), !Pk($A, 'g'^~ik, pk(~ik)), !DHSec(~ik),
+    Out(<$A, 'g'^~ik, pk(~ik)>) ]
+
+/* ---------------- Bob's prekeys ---------------- */
+rule Gen_SPK:
+  [ !Ltk($B, ~ik), Fr(~spk), Fr(~id) ]
+  --[ GenSPK($B, ~id, 'g'^~spk), KeySPK(~spk) ]->
+  [ !SPK($B, ~id, ~spk), !DHSec(~spk),
+    Out(<$B, ~id, 'g'^~spk, sign(<'ec', 'g'^~spk>, ~ik)>) ]
+
+rule Gen_OPK:                                   // unsigned, one-time
+  [ !Ltk($B, ~ik), Fr(~opk), Fr(~id) ]
+  --[ GenOPK($B, ~id, 'g'^~opk), KeyOPK(~opk) ]->
+  [ OPK($B, ~id, ~opk, 'fresh'), !DHSec(~opk), Out(<$B, ~id, 'g'^~opk>) ]
+
+rule Gen_PQOPK:                                 // signed, one-time
+  [ !Ltk($B, ~ik), Fr(~dk), Fr(~id) ]
+  --[ GenPQ($B, ~id, kpk(~dk)), KeyPQ(~dk) ]->
+  [ PQOPK($B, ~id, ~dk, 'fresh'),
+    Out(<$B, ~id, kpk(~dk), sign(<'kem', kpk(~dk)>, ~ik)>) ]
+
+rule Gen_PQSPK:                                 // signed, last resort (reusable)
+  [ !Ltk($B, ~ik), Fr(~dk), Fr(~id) ]
+  --[ GenPQ($B, ~id, kpk(~dk)), KeyPQ(~dk) ]->
+  [ !PQSPK($B, ~id, ~dk),
+    Out(<$B, ~id, kpk(~dk), sign(<'kem', kpk(~dk)>, ~ik)>) ]
+
+/* ---------------- Alice (initiator) ----------------
+ * DH computations are split over several rules (one exponentiation with a
+ * variable base per rule). This is semantically identical (all steps are
+ * local to Alice) but avoids the exponential blow-up of AC variants that
+ * made earlier Tamarin models replace DH by KEMs.
+ */
+rule Alice_1_OPK:
+  [ !Ltk($A, ~ika), !Pk($B, 'g'^~ikb, pk(~ikb)), Fr(~ek),
+    In(<SPKB, spkid, sign(<'ec', SPKB>, ~ikb),
+        PQPKB, pqid, sign(<'kem', PQPKB>, ~ikb), OPKB, opkid>) ]
+  --[ Neq(opkid, 'none'), KeyEK(~ek) ]->
+  [ St_A1($A, $B, ~ika, ~ek, 'g'^~ikb, SPKB, spkid, PQPKB, pqid, OPKB, opkid, SPKB^~ika),
+    !DHSec(~ek) ]
+
+rule Alice_1_noOPK:
+  [ !Ltk($A, ~ika), !Pk($B, 'g'^~ikb, pk(~ikb)), Fr(~ek),
+    In(<SPKB, spkid, sign(<'ec', SPKB>, ~ikb),
+        PQPKB, pqid, sign(<'kem', PQPKB>, ~ikb)>) ]
+  --[ KeyEK(~ek) ]->
+  [ St_A1($A, $B, ~ika, ~ek, 'g'^~ikb, SPKB, spkid, PQPKB, pqid, 'none', 'none', SPKB^~ika),
+    !DHSec(~ek) ]
+
+rule Alice_2:
+  [ St_A1(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1) ]
+  -->
+  [ St_A2(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1, IKB^~ek) ]
+
+rule Alice_3:
+  [ St_A2(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1, dh2) ]
+  -->
+  [ St_A3(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1, dh2, SPKB^~ek) ]
+
+rule Alice_4:
+  [ St_A3(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1, dh2, dh3) ]
+  --[ Neq(opkid, 'none') ]->
+  [ St_A4(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1, dh2, dh3, OPKB^~ek) ]
+
+rule Alice_Fin_OPK:
+  let SK = kdf(<dh1, dh2, dh3, dh4, KSS(~ss, PQPKB), PQX(PQPKB)>)
+      IKA = 'g'^~ika
+  in
+  [ St_A4(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, OPKB, opkid, dh1, dh2, dh3, dh4),
+    Fr(~ss), Fr(~m) ]
+  --[ AcceptA(A, B, SK, spkid, opkid, pqid), UsesA(A, B, SK, SPKB, PQPKB),
+      UsesOPK(A, B, SK, OPKB), SSA(A, B, PQPKB, ~ss) ]->
+  [ Out(<IKA, 'g'^~ek, encaps(~ss, PQPKB), spkid, opkid, pqid, aenc(SK, ~m, <IKA, IKB>)>) ]
+
+rule Alice_Fin_noOPK:
+  let SK = kdf(<dh1, dh2, dh3, KSS(~ss, PQPKB), PQX(PQPKB)>)
+      IKA = 'g'^~ika
+  in
+  [ St_A3(A, B, ~ika, ~ek, IKB, SPKB, spkid, PQPKB, pqid, 'none', 'none', dh1, dh2, dh3),
+    Fr(~ss), Fr(~m) ]
+  --[ AcceptA(A, B, SK, spkid, 'none', pqid), UsesA(A, B, SK, SPKB, PQPKB),
+      SSA(A, B, PQPKB, ~ss) ]->
+  [ Out(<IKA, 'g'^~ek, encaps(~ss, PQPKB), spkid, 'none', pqid, aenc(SK, ~m, <IKA, IKB>)>) ]
+
+restriction Neq: "All x y #i. Neq(x, y) @ #i ==> not (x = y)"
+
+/* ---------------- Bob (responder) ---------------- */
+rule Bob_1:
+  [ !Ltk($B, ~ikb), !Pk($A, IKA, VKA), !SPK($B, spkid, ~spk),
+    In(<IKA, EKA, CT, spkid, opkid, pqid, c>) ]
+  --[ DH1B($B, $A, spkid, IKA^~spk) ]->
+  [ St_B1($B, $A, ~ikb, ~spk, IKA, EKA, CT, spkid, opkid, pqid, c, IKA^~spk) ]
+
+rule Bob_2:
+  [ St_B1(B, A, ~ikb, ~spk, IKA, EKA, CT, spkid, opkid, pqid, c, dh1) ]
+  -->
+  [ St_B2(B, A, ~ikb, ~spk, IKA, EKA, CT, spkid, opkid, pqid, c, dh1, EKA^~ikb) ]
+
+rule Bob_3:
+  [ St_B2(B, A, ~ikb, ~spk, IKA, EKA, CT, spkid, opkid, pqid, c, dh1, dh2) ]
+  -->
+  [ St_B3(B, A, ~ikb, IKA, EKA, CT, spkid, opkid, pqid, c, dh1, dh2, EKA^~spk) ]
+
+rule Bob_4:                                      // uses and deletes OPK
+  [ St_B3(B, A, ~ikb, IKA, EKA, CT, spkid, opkid, pqid, c, dh1, dh2, dh3),
+    OPK(B, opkid, ~opk, rflag) ]
+  -->
+  [ St_B4(B, A, ~ikb, IKA, CT, spkid, opkid, pqid, c, dh1, dh2, dh3, EKA^~opk) ]
+
+rule Bob_Fin_OPK_PQOT:
+  let SK = kdf(<dh1, dh2, dh3, dh4, KSS(decaps(~dk, CT), kpk(~dk)), PQX(kpk(~dk))>)
+  in
+  [ St_B4(B, A, ~ikb, IKA, CT, spkid, opkid, pqid, c, dh1, dh2, dh3, dh4),
+    PQOPK(B, pqid, ~dk, rflag) ]
+  --[ Eq(aver(SK, c, <IKA, 'g'^~ikb>), aok),
+      AcceptB(B, A, SK, spkid, opkid, pqid, 'ot'),
+      AcceptBpk(B, A, SK, spkid, kpk(~dk)) ]-> [ ]
+
+rule Bob_Fin_OPK_PQLR:
+  let SK = kdf(<dh1, dh2, dh3, dh4, KSS(decaps(~dk, CT), kpk(~dk)), PQX(kpk(~dk))>)
+  in
+  [ St_B4(B, A, ~ikb, IKA, CT, spkid, opkid, pqid, c, dh1, dh2, dh3, dh4),
+    !PQSPK(B, pqid, ~dk) ]
+  --[ Eq(aver(SK, c, <IKA, 'g'^~ikb>), aok),
+      AcceptB(B, A, SK, spkid, opkid, pqid, 'lr'),
+      AcceptBpk(B, A, SK, spkid, kpk(~dk)) ]-> [ ]
+
+rule Bob_Fin_noOPK_PQOT:
+  let SK = kdf(<dh1, dh2, dh3, KSS(decaps(~dk, CT), kpk(~dk)), PQX(kpk(~dk))>)
+  in
+  [ St_B3(B, A, ~ikb, IKA, EKA, CT, spkid, 'none', pqid, c, dh1, dh2, dh3),
+    PQOPK(B, pqid, ~dk, rflag) ]
+  --[ Eq(aver(SK, c, <IKA, 'g'^~ikb>), aok),
+      AcceptB(B, A, SK, spkid, 'none', pqid, 'ot'),
+      AcceptBpk(B, A, SK, spkid, kpk(~dk)) ]-> [ ]
+
+rule Bob_Fin_noOPK_PQLR:
+  let SK = kdf(<dh1, dh2, dh3, KSS(decaps(~dk, CT), kpk(~dk)), PQX(kpk(~dk))>)
+  in
+  [ St_B3(B, A, ~ikb, IKA, EKA, CT, spkid, 'none', pqid, c, dh1, dh2, dh3),
+    !PQSPK(B, pqid, ~dk) ]
+  --[ Eq(aver(SK, c, <IKA, 'g'^~ikb>), aok),
+      AcceptB(B, A, SK, spkid, 'none', pqid, 'lr'),
+      AcceptBpk(B, A, SK, spkid, kpk(~dk)) ]-> [ ]
+
+/* ---------------- Classical compromise ---------------- */
+rule Rev_Ltk:   [ !Ltk(A, ~k) ]        --[ RevLtk(A), Rev(), RevIK(~k) ]->      [ Out(~k) ]
+rule Rev_SPK:   [ !SPK(B, id, ~k) ]    --[ RevSPK(B, id), RevSPKpub(B, 'g'^~k), Rev(), RevSPKk(~k) ]-> [ Out(~k) ]
+rule Rev_OPK:   [ OPK(B, id, ~k, 'fresh') ]   --[ RevOPK(B, id), RevOPKpub(B, 'g'^~k), Rev(), RevOPKk(~k) ]-> [ OPK(B, id, ~k, 'leaked'), Out(~k) ]
+rule Rev_PQOPK: [ PQOPK(B, id, ~k, 'fresh') ] --[ RevPQ(B, id), RevPQpub(B, kpk(~k)), Rev(), RevPQk(~k) ]->   [ PQOPK(B, id, ~k, 'leaked'), Out(~k) ]
+rule Rev_PQSPK: [ !PQSPK(B, id, ~k) ]  --[ RevPQ(B, id), RevPQpub(B, kpk(~k)), Rev(), RevPQk(~k) ]->   [ Out(~k) ]
+
+/* ---------------- Quantum adversary (HNDL) ---------------- */
+rule Q_Break:   [ ]               --[ QBreak() ]-> [ ]
+rule Q_DLog:    [ !DHSec(~x) ]    --[ QDLog(), QDLogk(~x) ]->  [ Out(~x) ]
+
+/* ======================= Lemmas ======================= */
+
+
+
+/* --- Typing helpers: revealed secrets come from the matching generator --- */
+lemma typ_ik  [reuse, use_induction]: "All k #i. RevIK(k) @ #i ==> Ex #j. KeyIK(k) @ #j & #j < #i"
+lemma typ_spk [reuse, use_induction]: "All k #i. RevSPKk(k) @ #i ==> Ex #j. KeySPK(k) @ #j & #j < #i"
+lemma typ_opk [reuse, use_induction]: "All k #i. RevOPKk(k) @ #i ==> Ex #j. KeyOPK(k) @ #j & #j < #i"
+lemma typ_pq  [reuse, use_induction]: "All k #i. RevPQk(k) @ #i ==> Ex #j. KeyPQ(k) @ #j & #j < #i"
+lemma typ_dl  [reuse, use_induction]: "All k #i. QDLogk(k) @ #i ==>
+   (Ex #j. KeyIK(k) @ #j) | (Ex #j. KeySPK(k) @ #j) | (Ex #j. KeyOPK(k) @ #j) | (Ex #j. KeyEK(k) @ #j)"
+
+/* --- Sanity --- */
+lemma exec_opk_ot: exists-trace
+  "Ex A B SK s o p #i #j.
+     AcceptA(A, B, SK, s, o, p) @ #i & AcceptB(B, A, SK, s, o, p, 'ot') @ #j &
+     not (Ex #r. Rev() @ #r) & not (Ex #q. QBreak() @ #q)"
+
+lemma exec_noopk_lr: exists-trace
+  "Ex A B SK s p #i #j.
+     AcceptA(A, B, SK, s, 'none', p) @ #i & AcceptB(B, A, SK, s, 'none', p, 'lr') @ #j &
+     not (Ex #r. Rev() @ #r) & not (Ex #q. QBreak() @ #q)"
+
+/* --- Prekey authenticity: Alice only uses Bob's genuine signed prekeys --- */
+lemma prekeys_authentic:
+  "All A B SK X P #i. UsesA(A, B, SK, X, P) @ #i ==>
+     ((Ex id #g. GenSPK(B, id, X) @ #g) & (Ex id #h. GenPQ(B, id, P) @ #h))
+   | (Ex #r. RevLtk(B) @ #r & #r < #i)
+   | (Ex #q. QBreak() @ #q & #q < #i)"
+
+/* --- Classical secrecy for Alice, with KCI (A's own IK may leak) --- */
+lemma secrecy_A_classical:
+  "All A B SK s o p #i #k. AcceptA(A, B, SK, s, o, p) @ #i & K(SK) @ #k ==>
+     (Ex #r. RevLtk(B) @ #r) | (Ex #q. QBreak() @ #q)"
+
+/* NOTE: prekey identifiers are unauthenticated labels (a malicious server can
+ * relabel them), so Alice-side lemmas are indexed by the PUBLIC KEYS Alice
+ * actually used, not by the identifiers in the bundle. */
+
+/* --- Forward secrecy for Alice: B's IK may leak after the session.
+ *     The one-time curve prekey is UNSIGNED, so a malicious server can swap it:
+ *     with an untrusted server FS rests on SPK and the PQ prekey only. --- */
+lemma fs_A:
+  "All A B SK X P #i #k. UsesA(A, B, SK, X, P) @ #i & K(SK) @ #k ==>
+     (Ex #r. RevLtk(B) @ #r & #r < #i)
+   | (Ex #q. QBreak() @ #q)
+   | ((Ex #a. RevSPKpub(B, X) @ #a) & (Ex #c. RevPQpub(B, P) @ #c))"
+
+/* --- Honest server: a genuine OPK adds a third independent FS factor --- */
+lemma fs_A_honest_opk:
+  "All A B SK X P O o #i #k #g.
+     UsesA(A, B, SK, X, P) @ #i & UsesOPK(A, B, SK, O) @ #i &
+     GenOPK(B, o, O) @ #g & K(SK) @ #k ==>
+     (Ex #r. RevLtk(B) @ #r & #r < #i)
+   | (Ex #q. QBreak() @ #q)
+   | ((Ex #a. RevSPKpub(B, X) @ #a) & (Ex #b. RevOPKpub(B, O) @ #b)
+      & (Ex #c. RevPQpub(B, P) @ #c))"
+
+/* --- Attack witness: a malicious server swaps the unsigned OPK; the session key
+ *     then falls to post-session compromise of IK_B + SPK + PQ prekey alone,
+ *     without ANY one-time curve prekey ever being revealed. --- */
+lemma opk_substitution_fs_loss: exists-trace
+  "Ex A B SK s o p O #i #k. AcceptA(A, B, SK, s, o, p) @ #i & UsesOPK(A, B, SK, O) @ #i &
+     not (o = 'none') & K(SK) @ #k &
+     not (Ex id #g. GenOPK(B, id, O) @ #g) &
+     not (Ex X id #b. RevOPK(X, id) @ #b) &
+     not (Ex #r. RevLtk(B) @ #r & #r < #i) & not (Ex #q. QBreak() @ #q)"
+
+/* --- Helper: the KEM shared secret is protected by the PQ prekey only --- */
+lemma ss_secrecy [reuse]:
+  "All A B P ss #i #k. SSA(A, B, P, ss) @ #i & K(ss) @ #k ==>
+     (Ex #c. RevPQpub(B, P) @ #c)
+   | (Ex #r. RevLtk(B) @ #r & #r < #i)
+   | (Ex #q. QBreak() @ #q & #q < #i)"
+
+/* --- HNDL: quantum break after the session; only the PQ key matters --- */
+lemma hndl_secrecy_A:
+  "All A B SK X P #i #k. UsesA(A, B, SK, X, P) @ #i & K(SK) @ #k ==>
+     (Ex #r. RevLtk(B) @ #r & #r < #i)
+   | (Ex #q. QBreak() @ #q & #q < #i)
+   | (Ex #c. RevPQpub(B, P) @ #c)"
+
+/* --- Known non-goal: an ACTIVE quantum adversary breaks PQXDH --- */
+lemma active_quantum_attack: exists-trace
+  "Ex A B SK s o p #i #k #q. AcceptA(A, B, SK, s, o, p) @ #i & K(SK) @ #k &
+     QBreak() @ #q & #q < #i &
+     not (Ex X #r. RevLtk(X) @ #r) & not (Ex Y id #c. RevPQ(Y, id) @ #c)"
+
+/* --- Helper: Bob's DH1 = DH(IK_A, SPK_B) is known only after IK_A or SPK_B leaks --- */
+lemma dh1_secrecy_B [reuse]:
+  "All B A s d #i #k. DH1B(B, A, s, d) @ #i & K(d) @ #k ==>
+     (Ex #r. RevLtk(A) @ #r & #r < #k)
+   | (Ex #a. RevSPK(B, s) @ #a & #a < #k)
+   | (Ex #q. QBreak() @ #q & #q < #k)"
+
+/* --- Classical secrecy for Bob (A authenticated only via DH1) --- */
+lemma secrecy_B:
+  "All A B SK s o p t #i #k. AcceptB(B, A, SK, s, o, p, t) @ #i & K(SK) @ #k ==>
+     (Ex #r. RevLtk(A) @ #r) | (Ex #a. RevSPK(B, s) @ #a) | (Ex #q. QBreak() @ #q)"
+
+/* --- Bob authenticates Alice: non-injective agreement on (A, B, SK).
+ *     (Identifiers are excluded: they are unauthenticated labels.) --- */
+lemma auth_B:
+  "All A B SK s o p t #i. AcceptB(B, A, SK, s, o, p, t) @ #i ==>
+     (Ex X P #j. UsesA(A, B, SK, X, P) @ #j & #j < #i)
+   | (Ex #r. RevLtk(A) @ #r & #r < #i)
+   | (Ex #a. RevSPK(B, s) @ #a & #a < #i)
+   | (Ex #q. QBreak() @ #q & #q < #i)"
+
+/* --- Helper: for a GENUINE PQ prekey of B, the encapsulated secret falls
+ *     only to that prekey's decapsulation key (quantum break irrelevant) --- */
+lemma ss_secrecy_honest [reuse]:
+  "All A B P ss id #i #g #k. SSA(A, B, P, ss) @ #i & GenPQ(B, id, P) @ #g &
+     K(ss) @ #k ==> (Ex #c. RevPQpub(B, P) @ #c)"
+
+/* --- Bob agrees with Alice on WHICH PQ prekey was used (KEM binding) --- */
+lemma auth_B_pqkey:
+  "All B A SK s P #i. AcceptBpk(B, A, SK, s, P) @ #i ==>
+     (Ex X #j. UsesA(A, B, SK, X, P) @ #j & #j < #i)
+   | (Ex #r. RevLtk(A) @ #r & #r < #i)
+   | (Ex #a. RevSPK(B, s) @ #a & #a < #i)
+   | (Ex #q. QBreak() @ #q & #q < #i)"
+
+/* --- HNDL secrecy from Bob's view: indexed by Bob's own PQ prekey --- */
+lemma hndl_secrecy_B:
+  "All B A SK s P #i #k. AcceptBpk(B, A, SK, s, P) @ #i & K(SK) @ #k ==>
+     (Ex #r. RevLtk(A) @ #r & #r < #i)
+   | (Ex #a. RevSPK(B, s) @ #a & #a < #i)
+   | (Ex #q. QBreak() @ #q & #q < #i)
+   | (Ex #c. RevPQpub(B, P) @ #c)"
+
+/* --- Re-encapsulation witness: Alice used P2, Bob believes P, same SK,
+ *     only P2 is ever compromised --- */
+lemma reencapsulation_attack: exists-trace
+  "Ex A B SK s P X P2 #i #j #c. AcceptBpk(B, A, SK, s, P) @ #i &
+     UsesA(A, B, SK, X, P2) @ #j & not (P = P2) & RevPQpub(B, P2) @ #c &
+     not (Ex #d. RevPQpub(B, P) @ #d) &
+     not (Ex Y #r. RevLtk(Y) @ #r) & not (Ex Y id #a. RevSPK(Y, id) @ #a) &
+     not (Ex #q. QBreak() @ #q)"
+
+/* --- HNDL witness: re-encapsulation + LATER quantum break breaks Bob's view,
+ *     although Bob's own PQ prekey P is never compromised --- */
+lemma hndl_reencapsulation_attack: exists-trace
+  "Ex A B SK s P X P2 #i #j #k #q. AcceptBpk(B, A, SK, s, P) @ #i &
+     UsesA(A, B, SK, X, P2) @ #j & not (P = P2) & K(SK) @ #k &
+     QBreak() @ #q & #i < #q &
+     not (Ex #d. RevPQpub(B, P) @ #d) &
+     not (Ex Y #r. RevLtk(Y) @ #r) & not (Ex Y id #a. RevSPK(Y, id) @ #a)"
+
+/* --- Replay: injective agreement holds iff some one-time key is used --- */
+lemma no_replay_with_opk:
+  "All A B SK s o p t t2 #i #j.
+     AcceptB(B, A, SK, s, o, p, t) @ #i & AcceptB(B, A, SK, s, o, p, t2) @ #j &
+     not (o = 'none') ==> #i = #j"
+
+lemma no_replay_with_pqopk:
+  "All A B SK s o p #i #j.
+     AcceptB(B, A, SK, s, o, p, 'ot') @ #i & AcceptB(B, A, SK, s, o, p, 'ot') @ #j
+     ==> #i = #j"
+
+lemma replay_without_onetime_keys: exists-trace
+  "Ex A B SK s p #i #j.
+     AcceptB(B, A, SK, s, 'none', p, 'lr') @ #i &
+     AcceptB(B, A, SK, s, 'none', p, 'lr') @ #j & not (#i = #j) &
+     not (Ex X #r. RevLtk(X) @ #r) & not (Ex #q. QBreak() @ #q)"
+
+end
