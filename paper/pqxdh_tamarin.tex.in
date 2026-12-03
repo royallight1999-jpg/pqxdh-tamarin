@@ -22,7 +22,7 @@
 \title{A Faithful \tool{Tamarin} Analysis of Signal's PQXDH:\\
 \large Real Diffie--Hellman, Harvest-Now-Decrypt-Later, and KEM Binding}
 \author{Najieb Tarhouni\\ \small Independent researcher\\
-\small\texttt{EMAIL-PLACEHOLDER}}
+\small ORCID: \href{https://orcid.org/0009-0006-0682-8011}{0009-0006-0682-8011}}
 \date{\small Version 0.2 --- 30 November 2026}
 
 \begin{document}
@@ -268,7 +268,7 @@ notions.
 \section*{Artifact}
 The model (\texttt{pqxdh\_faithful.spthy}), proof outputs and the script
 \texttt{run\_all.sh} reproducing Table~\ref{tab:results} are available at
-\texttt{REPO-PLACEHOLDER}. Tool versions: \tool{Tamarin} 1.12.0,
+\url{https://github.com/royallight1999-jpg/pqxdh-tamarin}. Tool versions: \tool{Tamarin} 1.12.0,
 \tool{Maude} 3.5.1.
 
 \section*{Use of AI Tools}
