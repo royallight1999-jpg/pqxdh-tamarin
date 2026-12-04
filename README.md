@@ -3,6 +3,7 @@
 
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24835041.svg)](https://doi.org/10.5281/zenodo.24835041)
+
 **Author:** Najieb Tarhouni (AI-assisted; every claim is a machine-checked Tamarin result)
 **Tooling:** tamarin-prover 1.12.0 · Maude 3.5.1
 **Paper:** [`paper/pqxdh_tamarin.pdf`](paper/pqxdh_tamarin.pdf) · **ORCID:** [0009-0006-0682-8011](https://orcid.org/0009-0006-0682-8011)
