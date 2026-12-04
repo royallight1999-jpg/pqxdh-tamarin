@@ -1,0 +1,21 @@
+{
+  "title": "A Faithful Tamarin Analysis of Signal's PQXDH: Real Diffie-Hellman, Harvest-Now-Decrypt-Later, and KEM Binding",
+  "upload_type": "software",
+  "description": "Tamarin model of Signal's PQXDH (revision 3) with real Diffie-Hellman, all four handshake modes, a malicious key server and a harvest-now-decrypt-later quantum adversary, under three KEM configurations (binding, non-binding, non-binding with the public key in the KDF). 26 lemmas per configuration, all resolved automatically; includes a Tamarin rediscovery of the KEM re-encapsulation attack and proofs of both countermeasures. Contains the model, full proof outputs, reproduction scripts and the paper draft. AI-assisted; every claim is machine-checked.",
+  "creators": [
+    {
+      "name": "Tarhouni, Najieb",
+      "orcid": "0009-0006-0682-8011"
+    }
+  ],
+  "license": "mit",
+  "keywords": [
+    "PQXDH",
+    "Signal",
+    "Tamarin prover",
+    "formal verification",
+    "post-quantum cryptography",
+    "KEM binding",
+    "harvest-now-decrypt-later"
+  ]
+}
